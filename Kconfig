@@ -15,7 +15,8 @@ config ZMK_RUNTIME_INPUT_PROCESSOR_INERTIA_BUCKETS
     default 66
     help
       Must be at least the window slice count plus two. Each processor keeps
-      five rolling buffers, so increasing this value uses more RAM.
+      four rolling buffers. Each additional bucket costs 32 bytes of RAM
+      per processor across both axes and both raw and scaled input.
 
 config ZMK_RUNTIME_INPUT_PROCESSOR_INERTIA_REVERSE_EXIT_MIN
     int "Minimum reverse counts that stop inertia"

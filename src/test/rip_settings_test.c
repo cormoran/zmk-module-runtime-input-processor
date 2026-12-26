@@ -291,6 +291,42 @@ static int inertia_tail_tick(const struct device *dev, int16_t *value) {
     return zmk_input_processor_runtime_test_inertia_tick_at(dev, k_uptime_get() + 1000, value);
 }
 
+/* Enter on Y, ignore X while active, then reverse and re-arm X. The
+ * driver receives unscaled relative input with an entry threshold of 10. */
+static int test_inertia_axis_history(const struct device *dev) {
+    static const struct {
+        uint16_t code;
+        int16_t value;
+        bool active;
+        int16_t expected_tick;
+    } reports[] = {
+        {INPUT_REL_X, 8, false},     {INPUT_REL_Y, -7, false},    {INPUT_REL_Y, -3, true},
+        {INPUT_REL_X, 30, true, -2}, {INPUT_REL_Y, 5, false},     {INPUT_REL_X, 3, false},
+        {INPUT_REL_X, -8, false},    {INPUT_REL_X, -2, true, -2}, {INPUT_REL_X, 5, false},
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(reports); i++) {
+        struct input_event event = {
+            .type = INPUT_EV_REL,
+            .code = reports[i].code,
+            .value = reports[i].value,
+        };
+        if (zmk_input_processor_handle_event(dev, &event, 0, 0, NULL) != ZMK_INPUT_PROC_CONTINUE ||
+            zmk_input_processor_runtime_test_inertia_active(dev) != reports[i].active) {
+            LOG_ERR("Unexpected inertia state at report %u", (unsigned)i);
+            return -EINVAL;
+        }
+        if (reports[i].expected_tick) {
+            int16_t output;
+            if (inertia_tail_tick(dev, &output) < 0 || output != reports[i].expected_tick) {
+                LOG_ERR("Unexpected inertia speed or axis at report %u", (unsigned)i);
+                return -EINVAL;
+            }
+        }
+    }
+    LOG_INF("PASS: rip_inertia_axis_history");
+    return 0;
+}
+
 static int test_inertia(void) {
     int ret = zmk_input_processor_runtime_test_inertia_latest_bucket();
     if (ret < 0) {
@@ -303,6 +339,7 @@ static int test_inertia(void) {
         LOG_ERR("Inertia sliding-window split/expiry check failed");
         return ret;
     }
+    LOG_INF("PASS: rip_inertia_ring_wrap");
     const struct device *dev = zmk_input_processor_runtime_find_by_name(TEST_PROCESSOR_NAME);
     if (!dev) {
         LOG_ERR("Test processor '%s' not found", TEST_PROCESSOR_NAME);
@@ -371,6 +408,11 @@ static int test_inertia(void) {
     }
     ret = zmk_input_processor_runtime_set_inertia_threshold(
         dev, 10, ZMK_INPUT_PROCESSOR_RUNTIME_WRITE_MODE_TEMPORARY);
+    if (ret < 0) {
+        return ret;
+    }
+
+    ret = test_inertia_axis_history(dev);
     if (ret < 0) {
         return ret;
     }

@@ -1,3 +1,4 @@
+import os
 import platform
 import shutil
 import subprocess
@@ -21,24 +22,18 @@ class NotFound:
     text: str
 
 class WestCommandsTests(unittest.TestCase):
-    WEST_TOPDIR: Path
     BUILD_DIR: Path
 
     @classmethod
     def setUpClass(cls):
-        cls.WEST_TOPDIR = Path(subprocess.run(
-            ["west", "topdir"],
-            capture_output=True,
-            text=True,
-        ).stdout.strip())
-        cls.BUILD_DIR = cls.WEST_TOPDIR / "build"
+        cls.BUILD_DIR = THIS_DIR / "build"
 
     @unittest.skipUnless(platform.system() == "Linux", "zmk-test is only supported on Linux")
     def test_zmk_test(self):
         tests_build = self.BUILD_DIR / "tests"
         shutil.rmtree(tests_build, ignore_errors=True)
 
-        result = run_west(["zmk-test", "tests", '-m', '.'])
+        result = run_west(["zmk-test", "tests", "-m", ".", "-d", str(self.BUILD_DIR)])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("PASS: studio", result.stdout,  result.stdout + result.stderr)
 
@@ -79,6 +74,8 @@ class WestCommandsTests(unittest.TestCase):
         result = run_west([
             "zmk-build",
             "tests/zmk-config/config",
+            "-d",
+            str(self.BUILD_DIR),
             "-m",
             "tests/zmk-config",
             ".",
@@ -90,6 +87,7 @@ class WestCommandsTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
         for artifact, entries in artifacts_and_expected_config.items():
+            self.check_processor_ram(artifact)
             config_path = self.BUILD_DIR / artifact / "zephyr" / ".config"
             self.assertTrue(config_path.exists(), f"{artifact} .config is missing")
             config_text = config_path.read_text()
@@ -101,6 +99,26 @@ class WestCommandsTests(unittest.TestCase):
                     if entry not in config_text:
                         self.fail(f"{entry} not found in {config_path} for {artifact}")
             self.assertTrue((config_path.parent / "zmk.uf2").exists(), f"{artifact} zmk.uf2 is missing in {config_path.parent}")
+
+    def check_processor_ram(self, artifact: str):
+        # Each XIAO fixture has one runtime input processor. Budget its mutable
+        # state separately from unrelated changes in the rest of the firmware.
+        build = self.BUILD_DIR / artifact
+        cache = (build / "CMakeCache.txt").read_text().splitlines()
+        nm = next(line.split("=", 1)[1] for line in cache if line.startswith("CMAKE_NM:"))
+        symbols = subprocess.check_output(
+            [nm, "-S", "--radix=d", str(build / "zephyr" / "zmk.elf")], text=True
+        )
+        processor = next(line for line in symbols.splitlines() if line.endswith(" runtime_data_0"))
+        size = int(processor.split()[1])
+        budget = 2688
+        report = f"- `{artifact}` processor RAM {size} B / {budget} B budget"
+        print(report)
+        if summary := os.getenv("GITHUB_STEP_SUMMARY"):
+            with open(summary, "a") as output:
+                print(report, file=output)
+        self.assertLessEqual(size, budget, artifact)
+
 
 if __name__ == "__main__":
     unittest.main()
