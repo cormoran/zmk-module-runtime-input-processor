@@ -122,6 +122,9 @@ static bool rip_rpc_handle_request(const zmk_custom_CallRequest *raw_request,
                                    pb_callback_t *encode_response) {
     cormoran_rip_Response *resp =
         ZMK_RPC_CUSTOM_SUBSYSTEM_RESPONSE_BUFFER_ALLOCATE(cormoran_rip, encode_response);
+    if (!resp) {
+        return false;
+    }
 
     cormoran_rip_Request req = cormoran_rip_Request_init_zero;
 

@@ -31,6 +31,8 @@
 #include <zmk/keymap.h>
 #include <zmk/keys.h>
 
+#include "inertia_window.h"
+
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 struct runtime_processor_config {
@@ -76,28 +78,19 @@ struct runtime_processor_config {
     uint16_t initial_inertia_fast_output_percent;
 };
 
-#define INERTIA_BUCKETS CONFIG_ZMK_RUNTIME_INPUT_PROCESSOR_INERTIA_BUCKETS
-#define INERTIA_WINDOW_SLICES CONFIG_ZMK_RUNTIME_INPUT_PROCESSOR_INERTIA_WINDOW_SLICES
-
-BUILD_ASSERT(INERTIA_BUCKETS >= INERTIA_WINDOW_SLICES + 2,
-             "Inertia bucket count must exceed window slices by at least two");
 BUILD_ASSERT(CONFIG_ZMK_RUNTIME_INPUT_PROCESSOR_INERTIA_REVERSE_EXIT_MIN <=
                  CONFIG_ZMK_RUNTIME_INPUT_PROCESSOR_INERTIA_REVERSE_EXIT_MAX,
              "Inertia reverse exit minimum must not exceed maximum");
 
-struct inertia_trigger_state {
-    /* Each bucket holds Q16 input spread uniformly over its time slice. */
-    uint64_t bucket_q16[INERTIA_BUCKETS];
-    int64_t bucket_number[INERTIA_BUCKETS];
-    int64_t last_report_ms;
-    bool has_report;
+struct inertia_axis_history {
+    struct inertia_window raw;
+    struct inertia_window scaled;
     int8_t direction;
 };
 
 /* Ignore isolated sensor jitter, but keep reversing much easier than entry. */
 #define INERTIA_REVERSE_EXIT_MIN CONFIG_ZMK_RUNTIME_INPUT_PROCESSOR_INERTIA_REVERSE_EXIT_MIN
 #define INERTIA_REVERSE_EXIT_MAX CONFIG_ZMK_RUNTIME_INPUT_PROCESSOR_INERTIA_REVERSE_EXIT_MAX
-#define INERTIA_SPEED_FRACTION_BITS 16
 
 struct runtime_processor_data {
     const struct device *dev;
@@ -189,12 +182,9 @@ struct runtime_processor_data {
     uint16_t persistent_inertia_fast_threshold;
     uint16_t persistent_inertia_fast_output_percent;
 
-    // Raw input drives inertia; a parallel post-scale window keeps the
-    // user-facing entry threshold in scroll units.
-    struct inertia_trigger_state inertia_trigger[2];
-    struct inertia_trigger_state inertia_scaled_trigger[2];
-    struct inertia_trigger_state inertia_measurement;
-    struct inertia_trigger_state inertia_scaled_measurement;
+    /* Each axis tracks entry in scroll units and speed in raw units.
+     * While active we continue measuring the triggering axis in place. */
+    struct inertia_axis_history inertia_history[2];
     bool inertia_active;
     bool inertia_fast_active;
     uint8_t inertia_axis;
@@ -343,10 +333,7 @@ static uint32_t saturating_add_amount(uint32_t current, uint32_t amount) {
 }
 
 static void inertia_clear_windows(struct runtime_processor_data *data) {
-    memset(data->inertia_trigger, 0, sizeof(data->inertia_trigger));
-    memset(data->inertia_scaled_trigger, 0, sizeof(data->inertia_scaled_trigger));
-    memset(&data->inertia_measurement, 0, sizeof(data->inertia_measurement));
-    memset(&data->inertia_scaled_measurement, 0, sizeof(data->inertia_scaled_measurement));
+    memset(data->inertia_history, 0, sizeof(data->inertia_history));
     data->inertia_speed_q16 = 0;
     data->inertia_output_remainder = 0;
     data->inertia_scale_remainder = 0;
@@ -374,68 +361,6 @@ static void inertia_stop(struct runtime_processor_data *data,
     }
 }
 
-static uint32_t inertia_bucket_ms(uint32_t window_ms) {
-    return (window_ms + INERTIA_WINDOW_SLICES - 1) / INERTIA_WINDOW_SLICES;
-}
-
-static void inertia_add_report(struct inertia_trigger_state *track, uint32_t amount,
-                               int64_t now, uint32_t window_ms) {
-    uint32_t bucket_ms = inertia_bucket_ms(window_ms);
-    int64_t start = track->has_report ? track->last_report_ms : now;
-    if (start > now) {
-        start = now;
-    }
-    if (start == now) {
-        int64_t number = now / bucket_ms;
-        size_t slot = number % INERTIA_BUCKETS;
-        if (track->bucket_number[slot] != number) {
-            track->bucket_number[slot] = number;
-            track->bucket_q16[slot] = 0;
-        }
-        track->bucket_q16[slot] += (uint64_t)amount << INERTIA_SPEED_FRACTION_BITS;
-        track->last_report_ms = now;
-        track->has_report = true;
-        return;
-    }
-    uint64_t duration = MAX(now - start, 1);
-    /* A report after a long pause only contributes its portion within the window. */
-    int64_t cursor = MAX(start, now - window_ms);
-    while (cursor < now) {
-        int64_t number = cursor / bucket_ms;
-        int64_t end = MIN(now, (number + 1) * bucket_ms);
-        size_t slot = number % INERTIA_BUCKETS;
-        if (track->bucket_number[slot] != number) {
-            track->bucket_number[slot] = number;
-            track->bucket_q16[slot] = 0;
-        }
-        track->bucket_q16[slot] += ((uint64_t)amount << INERTIA_SPEED_FRACTION_BITS) *
-                                   (end - cursor) / duration;
-        cursor = end;
-    }
-    track->last_report_ms = now;
-    track->has_report = true;
-}
-
-static uint64_t inertia_window_total_q16(const struct inertia_trigger_state *track,
-                                         int64_t now, uint32_t window_ms) {
-    uint32_t bucket_ms = inertia_bucket_ms(window_ms);
-    int64_t start = now - window_ms;
-    uint64_t total = 0;
-    for (size_t slot = 0; slot < INERTIA_BUCKETS; slot++) {
-        int64_t bucket_start = track->bucket_number[slot] * bucket_ms;
-        int64_t bucket_end = bucket_start + bucket_ms;
-        if (track->bucket_q16[slot] == 0 || bucket_end <= start || bucket_start > now) {
-            continue;
-        }
-        if (bucket_start < start) {
-            total += track->bucket_q16[slot] * (bucket_end - start) / bucket_ms;
-        } else {
-            total += track->bucket_q16[slot];
-        }
-    }
-    return total;
-}
-
 static uint32_t inertia_raw_threshold(const struct runtime_processor_data *data) {
     if (data->scale_multiplier == 0 || data->scale_divisor == 0) {
         return data->inertia_threshold;
@@ -448,7 +373,7 @@ static uint32_t inertia_raw_threshold(const struct runtime_processor_data *data)
 
 #if IS_ENABLED(CONFIG_ZMK_RUNTIME_INPUT_PROCESSOR_TEST)
 int zmk_input_processor_runtime_test_inertia_sliding_window(void) {
-    struct inertia_trigger_state track = {0};
+    struct inertia_window track = {0};
     inertia_add_report(&track, 10, 100, 40);
     inertia_add_report(&track, 20, 120, 40);
     if (inertia_window_total_q16(&track, 120, 40) != (30ULL << INERTIA_SPEED_FRACTION_BITS)) {
@@ -460,6 +385,33 @@ int zmk_input_processor_runtime_test_inertia_sliding_window(void) {
     /* An 80 ms report contributes half its value to a 40 ms window. */
     inertia_add_report(&track, 40, 200, 40);
     if (inertia_window_total_q16(&track, 200, 40) != (20ULL << INERTIA_SPEED_FRACTION_BITS)) {
+        return -EINVAL;
+    }
+
+    /* Two milliseconds per bucket. At a boundary, the oldest slice
+     * contributes only half and the new slot must be empty after wrap. */
+    const uint32_t window_ms = INERTIA_WINDOW_SLICES * 2 - 1;
+    const uint64_t unit = 1ULL << INERTIA_SPEED_FRACTION_BITS;
+    memset(&track, 0, sizeof(track));
+    inertia_add_report(&track, 1, 0, window_ms);
+    int64_t now = 0;
+    for (size_t i = 0; i < INERTIA_BUCKETS * 2; i++) {
+        now += 2;
+        inertia_add_report(&track, 2, now, window_ms);
+    }
+    if (inertia_window_total_q16(&track, now, window_ms) != window_ms * unit ||
+        inertia_latest_rate_q16(&track, now, window_ms) != window_ms * unit) {
+        return -EINVAL;
+    }
+    /* A same-tick report belongs to the new slot. A long pause expires
+     * the entire ring, even across a 32-bit millisecond wrap. */
+    inertia_add_report(&track, 3, now, window_ms);
+    if (inertia_window_total_q16(&track, now, window_ms) != (window_ms + 3) * unit) {
+        return -EINVAL;
+    }
+    now += 1LL << 34;
+    inertia_add_report(&track, 1, now, window_ms);
+    if (inertia_window_total_q16(&track, now, window_ms) != 0) {
         return -EINVAL;
     }
     return 0;
@@ -484,24 +436,8 @@ static int16_t inertia_finish_interval(struct runtime_processor_data *data, int6
      * current rate from the latest bucket, rather than the whole window, so
      * inertia can take over promptly when physical motion slows or stops.
      * Convert the bucket to window units before subtracting the retained peak. */
-    uint32_t bucket_ms = inertia_bucket_ms(data->inertia_window_ms);
-    const struct inertia_trigger_state *measurement = &data->inertia_measurement;
-    uint64_t physical_q16 = 0;
-    if (measurement->has_report && now - measurement->last_report_ms < bucket_ms) {
-        int64_t bucket_number = measurement->last_report_ms / bucket_ms;
-        size_t slot = bucket_number % INERTIA_BUCKETS;
-        /* Distributed reports end just before last_report_ms; at an exact
-         * boundary their latest populated bucket is the preceding one. */
-        if (bucket_number > 0 &&
-            (measurement->bucket_number[slot] != bucket_number ||
-             measurement->bucket_q16[slot] == 0)) {
-            bucket_number--;
-            slot = bucket_number % INERTIA_BUCKETS;
-        }
-        if (measurement->bucket_number[slot] == bucket_number) {
-            physical_q16 = measurement->bucket_q16[slot] * data->inertia_window_ms / bucket_ms;
-        }
-    }
+    uint64_t physical_q16 = inertia_latest_rate_q16(&data->inertia_history[data->inertia_axis].raw,
+                                                    now, data->inertia_window_ms);
     /* Fast mode raises the total target, not just the supplemental output:
      * physical + inertia = retained peak * fast percentage. */
     uint64_t target_q16 = data->inertia_speed_q16;
@@ -578,36 +514,33 @@ int zmk_input_processor_runtime_test_inertia_latest_bucket(void) {
     int64_t now = 1000 * bucket_ms;
     /* Older input remains in the window, but only the latest bucket offsets
      * inertia. Its rate is 40 window counts, leaving 60 * 20/100 = 12. */
-    inertia_add_report(&data.inertia_measurement, 100, now - bucket_ms, 100);
-    inertia_add_report(&data.inertia_measurement, 1, now, 100);
+    struct inertia_window *measurement = &data.inertia_history[0].raw;
+    inertia_add_report(measurement, 100, now - bucket_ms, 100);
+    inertia_add_report(measurement, 1, now, 100);
     size_t slot = (now / bucket_ms) % INERTIA_BUCKETS;
-    data.inertia_measurement.bucket_number[slot] = now / bucket_ms;
-    data.inertia_measurement.bucket_q16[slot] =
-        (40ULL * bucket_ms << INERTIA_SPEED_FRACTION_BITS) / 100;
+    measurement->bucket_q16[slot] = (40ULL * bucket_ms << INERTIA_SPEED_FRACTION_BITS) / 100;
     if (inertia_finish_interval(&data, now) != 12) {
         return -EINVAL;
     }
     /* A report ending exactly on a bucket boundary populated the preceding
      * bucket, which is still the latest measurement for this tick. */
     size_t previous_slot = (slot + INERTIA_BUCKETS - 1) % INERTIA_BUCKETS;
-    data.inertia_measurement.bucket_number[previous_slot] = now / bucket_ms - 1;
-    data.inertia_measurement.bucket_q16[previous_slot] = data.inertia_measurement.bucket_q16[slot];
-    data.inertia_measurement.bucket_q16[slot] = 0;
+    measurement->bucket_q16[previous_slot] = measurement->bucket_q16[slot];
+    measurement->bucket_q16[slot] = 0;
     if (inertia_finish_interval(&data, now) != 12) {
         return -EINVAL;
     }
-    data.inertia_measurement.bucket_q16[slot] = data.inertia_measurement.bucket_q16[previous_slot];
+    measurement->bucket_q16[slot] = measurement->bucket_q16[previous_slot];
     data.inertia_direction = -1;
     if (inertia_finish_interval(&data, now) != -12) {
         return -EINVAL;
     }
     /* Equal/faster physical input never produces opposite inertia. */
-    data.inertia_measurement.bucket_q16[slot] =
-        (100ULL * bucket_ms << INERTIA_SPEED_FRACTION_BITS) / 100;
+    measurement->bucket_q16[slot] = (100ULL * bucket_ms << INERTIA_SPEED_FRACTION_BITS) / 100;
     if (inertia_finish_interval(&data, now) != 0) {
         return -EINVAL;
     }
-    data.inertia_measurement.bucket_q16[slot] *= 2;
+    measurement->bucket_q16[slot] *= 2;
     if (inertia_finish_interval(&data, now) != 0) {
         return -EINVAL;
     }
@@ -619,23 +552,20 @@ int zmk_input_processor_runtime_test_inertia_latest_bucket(void) {
     data.inertia_direction = 1;
     data.inertia_fast_active = true;
     data.inertia_fast_output_percent = 200;
-    data.inertia_measurement.bucket_q16[slot] =
-        (40ULL * bucket_ms << INERTIA_SPEED_FRACTION_BITS) / 100;
+    measurement->bucket_q16[slot] = (40ULL * bucket_ms << INERTIA_SPEED_FRACTION_BITS) / 100;
     if (inertia_finish_interval(&data, now) != 32) {
         return -EINVAL;
     }
     /* At the doubled target, physical input leaves no supplemental output. */
-    data.inertia_measurement.bucket_q16[slot] =
-        (200ULL * bucket_ms << INERTIA_SPEED_FRACTION_BITS) / 100;
+    measurement->bucket_q16[slot] = (200ULL * bucket_ms << INERTIA_SPEED_FRACTION_BITS) / 100;
     if (inertia_finish_interval(&data, now) != 0) {
         return -EINVAL;
     }
-    data.inertia_measurement.bucket_q16[slot] *= 2;
+    measurement->bucket_q16[slot] *= 2;
     if (inertia_finish_interval(&data, now) != 0) {
         return -EINVAL;
     }
-    data.inertia_measurement.bucket_q16[slot] =
-        (40ULL * bucket_ms << INERTIA_SPEED_FRACTION_BITS) / 100;
+    measurement->bucket_q16[slot] = (40ULL * bucket_ms << INERTIA_SPEED_FRACTION_BITS) / 100;
     data.inertia_direction = -1;
     if (inertia_finish_interval(&data, now) != -32 ||
         inertia_finish_interval(&data, now + bucket_ms) != -40) {
@@ -715,14 +645,14 @@ static void inertia_work_handler(struct k_work *work) {
 
 static void inertia_start(struct runtime_processor_data *data, uint8_t axis, int8_t direction,
                           uint16_t output_code, int64_t now) {
-    uint64_t initial_amount_q16 = inertia_window_total_q16(
-        &data->inertia_trigger[axis], now, data->inertia_window_ms);
-    data->inertia_measurement = data->inertia_trigger[axis];
-    data->inertia_scaled_measurement = data->inertia_scaled_trigger[axis];
-    data->inertia_fast_active = data->inertia_fast_threshold > 0 &&
-        inertia_window_total_q16(&data->inertia_scaled_measurement, now,
-                                 data->inertia_window_ms) >=
+    const struct inertia_axis_history *history = &data->inertia_history[axis];
+    uint64_t initial_amount_q16 =
+        inertia_window_total_q16(&history->raw, now, data->inertia_window_ms);
+    data->inertia_fast_active =
+        data->inertia_fast_threshold > 0 &&
+        inertia_window_total_q16(&history->scaled, now, data->inertia_window_ms) >=
             (uint64_t)data->inertia_fast_threshold << INERTIA_SPEED_FRACTION_BITS;
+    data->inertia_axis = axis;
     data->inertia_active = true;
     if (data->inertia_notifications_enabled) {
         raise_zmk_input_processor_inertia_state_changed(
@@ -734,11 +664,8 @@ static void inertia_start(struct runtime_processor_data *data, uint8_t axis, int
                                                                            ? ZMK_INPUT_PROCESSOR_INERTIA_FAST_INPUT_STARTED
                                                                            : ZMK_INPUT_PROCESSOR_INERTIA_FAST_INPUT_STOPPED});
     }
-    data->inertia_axis = axis;
     data->inertia_direction = direction;
     data->inertia_output_code = output_code;
-    memset(data->inertia_trigger, 0, sizeof(data->inertia_trigger));
-    memset(data->inertia_scaled_trigger, 0, sizeof(data->inertia_scaled_trigger));
     data->inertia_speed_q16 = initial_amount_q16;
     data->inertia_output_remainder = 0;
     data->inertia_scale_remainder = 0;
@@ -760,6 +687,7 @@ static void inertia_handle_physical_event(struct runtime_processor_data *data, u
         return;
     }
 
+    struct inertia_axis_history *history = &data->inertia_history[axis];
     const uint32_t magnitude = input_value_magnitude(raw_value);
     const int8_t direction = raw_value < 0 ? -1 : 1;
 
@@ -790,15 +718,12 @@ static void inertia_handle_physical_event(struct runtime_processor_data *data, u
         data->inertia_reverse_start = 0;
         data->inertia_output_code = event->code;
         int64_t now = k_uptime_get();
-        struct inertia_trigger_state *measurement = &data->inertia_measurement;
-        inertia_add_report(measurement, magnitude, now, data->inertia_window_ms);
+        inertia_add_report(&history->raw, magnitude, now, data->inertia_window_ms);
         if (event->value != 0 && (event->value < 0 ? -1 : 1) == direction) {
-            inertia_add_report(&data->inertia_scaled_measurement,
-                               input_value_magnitude(event->value), now,
+            inertia_add_report(&history->scaled, input_value_magnitude(event->value), now,
                                data->inertia_window_ms);
             if (!data->inertia_fast_active && data->inertia_fast_threshold > 0 &&
-                inertia_window_total_q16(&data->inertia_scaled_measurement, now,
-                                         data->inertia_window_ms) >=
+                inertia_window_total_q16(&history->scaled, now, data->inertia_window_ms) >=
                     (uint64_t)data->inertia_fast_threshold << INERTIA_SPEED_FRACTION_BITS) {
                 data->inertia_fast_active = true;
                 if (data->inertia_notifications_enabled) {
@@ -810,7 +735,7 @@ static void inertia_handle_physical_event(struct runtime_processor_data *data, u
             }
         }
         uint64_t measured_speed_q16 =
-            inertia_window_total_q16(measurement, now, data->inertia_window_ms);
+            inertia_window_total_q16(&history->raw, now, data->inertia_window_ms);
         if (measured_speed_q16 > data->inertia_speed_q16) {
             data->inertia_speed_q16 = measured_speed_q16;
         }
@@ -818,22 +743,19 @@ static void inertia_handle_physical_event(struct runtime_processor_data *data, u
         return;
     }
 
-    struct inertia_trigger_state *trigger = &data->inertia_trigger[axis];
-    struct inertia_trigger_state *scaled_trigger = &data->inertia_scaled_trigger[axis];
     int64_t now = k_uptime_get();
-    if (trigger->direction != direction) {
-        memset(trigger, 0, sizeof(*trigger));
-        memset(scaled_trigger, 0, sizeof(*scaled_trigger));
-        trigger->direction = direction;
+    if (history->direction != direction) {
+        memset(history, 0, sizeof(*history));
+        history->direction = direction;
     }
-    inertia_add_report(trigger, magnitude, now, data->inertia_window_ms);
+    inertia_add_report(&history->raw, magnitude, now, data->inertia_window_ms);
     if (event->value == 0 || (event->value < 0 ? -1 : 1) != direction) {
         return;
     }
-    inertia_add_report(scaled_trigger, input_value_magnitude(event->value), now,
+    inertia_add_report(&history->scaled, input_value_magnitude(event->value), now,
                        data->inertia_window_ms);
 
-    if (inertia_window_total_q16(scaled_trigger, now, data->inertia_window_ms) >=
+    if (inertia_window_total_q16(&history->scaled, now, data->inertia_window_ms) >=
         (uint64_t)data->inertia_threshold << INERTIA_SPEED_FRACTION_BITS) {
         inertia_start(data, axis, direction, event->code, now);
     }

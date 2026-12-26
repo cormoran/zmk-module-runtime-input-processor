@@ -227,9 +227,11 @@ and the setters take a `zmk_input_processor_runtime_write_mode`
     axis. Its optional activity display enables memory-only Studio RPC
     notifications for this processor, defaults to off, and changes the area
     background while inertia is active.
-  - Kconfig controls rolling bucket count, window slices, and reverse exit
-    bounds. See
-    `Kconfig` for the complete `ZMK_RUNTIME_INPUT_PROCESSOR_INERTIA_*` options.
+  - Each processor allocates four rolling buffers for raw and scaled input
+    on X and Y. Their buckets use 32 bytes per time slice across the four
+    buffers, or 2,112 bytes with the default 66 buckets. The active axis
+    continues to use its existing history after inertia starts.
+    See `Kconfig` for the `ZMK_RUNTIME_INPUT_PROCESSOR_INERTIA_*` options.
   - Speed is stored with fractional precision, so the exponential tail keeps
     its shape at low speeds
 
