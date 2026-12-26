@@ -101,23 +101,29 @@ class WestCommandsTests(unittest.TestCase):
             self.assertTrue((config_path.parent / "zmk.uf2").exists(), f"{artifact} zmk.uf2 is missing in {config_path.parent}")
 
     def check_processor_ram(self, artifact: str):
-        # Each XIAO fixture has one runtime input processor. Budget its mutable
-        # state separately from unrelated changes in the rest of the firmware.
+        # Budget processor instances separately from unrelated firmware changes.
         build = self.BUILD_DIR / artifact
         cache = (build / "CMakeCache.txt").read_text().splitlines()
         nm = next(line.split("=", 1)[1] for line in cache if line.startswith("CMAKE_NM:"))
         symbols = subprocess.check_output(
             [nm, "-S", "--radix=d", str(build / "zephyr" / "zmk.elf")], text=True
         )
-        processor = next(line for line in symbols.splitlines() if line.endswith(" runtime_data_0"))
-        size = int(processor.split()[1])
+        sizes = []
+        for line in symbols.splitlines():
+            fields = line.split()
+            if len(fields) == 4 and fields[-1].startswith("runtime_data_"):
+                sizes.append(int(fields[1]))
+        self.assertEqual(len(sizes), 3, f"{artifact} should include three input processors")
         budget = 2688
-        report = f"- `{artifact}` processor RAM {size} B / {budget} B budget"
+        report = (
+            f"- `{artifact}` processor RAM {sum(sizes):,} B total, "
+            f"{max(sizes):,} B largest instance / {budget:,} B budget"
+        )
         print(report)
         if summary := os.getenv("GITHUB_STEP_SUMMARY"):
             with open(summary, "a") as output:
                 print(report, file=output)
-        self.assertLessEqual(size, budget, artifact)
+        self.assertLessEqual(max(sizes), budget, artifact)
 
 
 if __name__ == "__main__":
